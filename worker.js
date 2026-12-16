@@ -30,11 +30,40 @@ function rateLimit(ip, limit = 60, windowMs = 60000) {
   if (!entry || now > entry.resetAt) {
     entry = { count: 1, resetAt: now + windowMs };
     memoryRateLimit.set(ip, entry);
-    return { ok: true, remaining: limit - 1 };
+    if (memoryRateLimit.size > 10000) {
+      for (const [k, v] of memoryRateLimit) if (now > v.resetAt) memoryRateLimit.delete(k);
+    }
+    return { ok: true, remaining: limit - 1, resetAt: entry.resetAt, limit };
   }
   entry.count++;
-  if (entry.count > limit) return { ok: false, remaining: 0, retryAfter: Math.ceil((entry.resetAt - now) / 1000) };
-  return { ok: true, remaining: limit - entry.count };
+  if (entry.count > limit) return { ok: false, remaining: 0, resetAt: entry.resetAt, limit, retryAfter: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  return { ok: true, remaining: limit - entry.count, resetAt: entry.resetAt, limit };
+}
+ 
+// Antiabuso: API pública somente leitura da própria conexão, sem chave
+// obrigatória e sem elevação por chave falsa/inventada. Teto fixo por IP.
+const RATE_LIMIT = 90;
+const MAX_BODY_BYTES = 16384;
+const EXPOSE_HEADERS = 'X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After';
+function rateHeaders(rl) {
+  return {
+    'X-RateLimit-Limit': String(rl.limit),
+    'X-RateLimit-Remaining': String(Math.max(0, rl.remaining)),
+    'X-RateLimit-Reset': String(Math.ceil(rl.resetAt / 1000)),
+    'Access-Control-Expose-Headers': EXPOSE_HEADERS
+  };
+}
+function erroJson(status, error, rl, extra = {}) {
+  return new Response(JSON.stringify({ ok: false, error }, null, 2), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+      ...(rl ? rateHeaders(rl) : {}),
+      ...extra
+    }
+  });
 }
 
 // Mapeamento de códigos de países ISO-2 para nomes amigáveis em português e bandeiras
@@ -947,76 +976,8 @@ export async function resolverGeolocalizacaoEConexao(ip, infoIp, cf = {}, isCons
     };
   }
 
-  // 4. Consulta externa de IP público ou ambiente local sem Cloudflare headers
-  const cacheKey = `geo:${ip}`;
-  const cached = geoLookupCache.get(cacheKey);
-  const now = Date.now();
-  if (cached && now < cached.expiraEm) {
-    return cached.dados;
-  }
-
-  // Lookup online leve com timeout estrito de 1.2 segundos (100% HTTPS para conformidade com segurança Cloudflare)
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 1200);
-    const lookupRes = await fetch(`https://ipwhois.app/json/${encodeURIComponent(ip)}`, {
-      signal: ctrl.signal,
-      headers: { 'Accept': 'application/json' }
-    });
-    clearTimeout(timer);
-
-    if (lookupRes.ok) {
-      const data = await lookupRes.json();
-      if (data && (data.success !== false)) {
-        const pCode = (data.country_code || '').toUpperCase();
-        const pInfo = PAISES_MAP[pCode] || { nome: data.country || pCode, flag: '🌐', continente: 'Desconhecido' };
-        const prov = data.org || data.isp || 'Desconhecido';
-        const asnNum = data.asn ? parseInt(String(data.asn).replace(/\D/g, ''), 10) : null;
-        const isHosting = HOSTING_KEYWORDS.some(k => prov.toLowerCase().includes(k) || (String(data.asn) || '').toLowerCase().includes(k));
-
-        const resLookup = {
-          geolocalizacao: {
-            disponivel: true,
-            pais: pCode,
-            paisNome: pInfo.nome,
-            bandeira: pInfo.flag,
-            continente: pInfo.continente,
-            estado: data.region || null,
-            cidade: data.city || null,
-            codigoPostal: data.postal || null,
-            fusoHorario: data.timezone_gmt || null,
-            metroCode: null,
-            coordenadas: { latitude: data.latitude, longitude: data.longitude },
-            origemDados: 'ip_lookup_service'
-          },
-          conexao: {
-            asn: asnNum,
-            provedor: prov,
-            datacenterColo: 'INTERNET',
-            datacenterDescricao: data.asn || prov,
-            protocoloHttp: 'HTTP/2',
-            tls: { versao: 'TLSv1.3', cipher: null }
-          },
-          analiseRisco: {
-            isHosting,
-            isAnycast: false,
-            isVpnOuProxy: isHosting,
-            isTor: false,
-            scoreRisco: isHosting ? 25 : 5,
-            tipoConexao: isHosting ? 'datacenter_hosting' : 'residencial',
-            classificacao: isHosting ? 'IP de Nuvem / Servidor' : 'Conexão Residencial / Comercial'
-          }
-        };
-
-        geoLookupCache.set(cacheKey, { dados: resLookup, expiraEm: now + 3600000 });
-        return resLookup;
-      }
-    }
-  } catch (_) {
-    // Timeout ou erro de rede: continua para fallback seguro
-  }
-
-  // Fallback padrão se não for possível obter dados externos
+  // Sem consulta externa: só dados da borda da própria conexão; sem eles,
+  // devolve geolocalização indisponível em vez de chamar terceiro.
   return {
     geolocalizacao: {
       disponivel: false,
@@ -1030,7 +991,7 @@ export async function resolverGeolocalizacaoEConexao(ip, infoIp, cf = {}, isCons
       fusoHorario: null,
       metroCode: null,
       coordenadas: { latitude: null, longitude: null },
-      origemDados: 'fallback_sem_rede'
+      origemDados: 'sem_dados_borda'
     },
     conexao: {
       asn: null,
@@ -1216,52 +1177,8 @@ function analisarDispositivoReal(b, req) {
   };
 }
 
-async function handleRequest(request, env, ctx) {
+async function handleRequestInner(request, env, ctx) {
   const url = new URL(request.url);
-
-  // 1. Preflight CORS aberto para uso universal em APIs e Frontends
-  if (request.method === 'OPTIONS') {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key, Accept, User-Agent, X-Requested-With',
-        'Access-Control-Max-Age': '86400'
-      }
-    });
-  }
-
-  // 2. Rate Limit na borda (300/min com token, 90/min anônimo)
-  const authHeader = request.headers.get('Authorization') || request.headers.get('x-api-key') || '';
-  const cleanKey = authHeader.replace(/^Bearer\s+/i, '').trim();
-  const isAuth = Boolean(
-    cleanKey && (
-      cleanKey.startsWith('cli_live_') || 
-      cleanKey.startsWith('cli_pro_') || 
-      cleanKey.startsWith('cli_master_') || 
-      cleanKey.startsWith('pnt_live_') ||
-      (env && (env.API_KEY === cleanKey || env.PRO_KEY === cleanKey))
-    ) && cleanKey.length >= 16
-  );
-  const ipVisitante = clientIp(request);
-  const maxReqs = isAuth ? 300 : 90;
-  const rl = await rateLimit(`ip-info:${ipVisitante}`, maxReqs, 60, env);
-
-  if (!rl.ok) {
-    return new Response(JSON.stringify({
-      ok: false,
-      error: 'Limite de requisições excedido. Limite gratuito: 90 req/min.',
-      retryAfterSeconds: Math.ceil((rl.resetAt - Date.now()) / 1000)
-    }, null, 2), {
-      status: 429,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Access-Control-Allow-Origin': '*',
-        'Retry-After': String(Math.max(1, Math.ceil((rl.resetAt - Date.now()) / 1000)))
-      }
-    });
-  }
 
   const lowerPath = url.pathname.toLowerCase();
 
@@ -1349,7 +1266,10 @@ async function handleRequest(request, env, ctx) {
     '127.0.0.1'
   );
 
-  const ipFinal = String(ipParam || headerIp).trim();
+  if (ipParam && String(ipParam).trim() !== headerIp) {
+    return erroJson(400, 'Consulta disponivel apenas para o IP da propria conexao.');
+  }
+  const ipFinal = headerIp;
   const infoIp = classificarIp(ipFinal);
 
   const headerUa = request.headers.get('user-agent') || '';
@@ -1396,7 +1316,7 @@ async function handleRequest(request, env, ctx) {
 
   // 5. Geolocalização, Telecom, ASN e Análise de Risco (Anycast / Cloudflare Edge / Base de Conhecimento)
   const cf = request.cf || {};
-  const isConsultaExterna = Boolean(ipParam && ipParam !== headerIp);
+  const isConsultaExterna = false;
   const infoRede = await resolverGeolocalizacaoEConexao(ipFinal, infoIp, cf, isConsultaExterna);
 
   const { geolocalizacao, conexao, analiseRisco } = infoRede;
@@ -1461,7 +1381,7 @@ async function handleRequest(request, env, ctx) {
       isPrivado: infoIp.isPrivado,
       faixaCidrEstimada: infoIp.faixaCidrEstimada || null,
       versaoExpandida: infoIp.versaoExpandida || null,
-      origem: ipParam ? 'parametro_consulta' : 'cabecalho_conexao'
+      origem: 'cabecalho_conexao'
     },
     navegador: infoUa.navegador,
     sistemaOperacional: infoUa.sistemaOperacional,
@@ -1507,6 +1427,54 @@ async function handleRequest(request, env, ctx) {
       'Permissions-Policy': 'ch-ua-platform-version=*'
     }
   });
+}
+
+async function handleRequest(request, env, ctx) {
+  const url = new URL(request.url);
+  if (request.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Accept',
+        'Access-Control-Expose-Headers': EXPOSE_HEADERS,
+        'Access-Control-Max-Age': '86400',
+        'Cache-Control': 'no-store'
+      }
+    });
+  }
+  // Chave (x-api-key/Authorization) é ignorada: não exige e não eleva o teto.
+  const rl = rateLimit(`ip-info:${clientIp(request)}`, RATE_LIMIT, 60000);
+  if (!rl.ok) {
+    return erroJson(429, 'Limite de requisições excedido. Limite gratuito: 90 req/min.', rl,
+      { 'Retry-After': String(rl.retryAfter) });
+  }
+  if (!['GET', 'HEAD', 'POST'].includes(request.method)) {
+    return erroJson(405, 'Metodo nao permitido.', rl, { Allow: 'GET, HEAD, POST, OPTIONS' });
+  }
+  if (request.method === 'POST') {
+    const declared = parseInt(request.headers.get('content-length') || '0', 10);
+    if (declared > MAX_BODY_BYTES) return erroJson(413, 'Corpo da requisicao muito grande.', rl);
+    if (request.body) {
+      const text = await request.clone().text().catch(() => '');
+      if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
+        return erroJson(413, 'Corpo da requisicao muito grande.', rl);
+      }
+    }
+  }
+  let resp;
+  if (url.pathname === '/health' && request.method !== 'POST') {
+    resp = new Response(JSON.stringify({ ok: true, status: 'online' }), {
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }
+    });
+  } else {
+    resp = await handleRequestInner(request, env, ctx);
+  }
+  const headers = new Headers(resp.headers);
+  for (const [k, v] of Object.entries(rateHeaders(rl))) headers.set(k, v);
+  if (!headers.has('Cache-Control')) headers.set('Cache-Control', 'no-store');
+  return new Response(request.method === 'HEAD' ? null : resp.body, { status: resp.status, headers });
 }
 
 export default {
